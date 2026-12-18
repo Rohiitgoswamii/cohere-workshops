@@ -152,3 +152,32 @@ def test_rejects_unknown_revision(repository: Path) -> None:
 def test_rejects_option_like_revision(repository: Path) -> None:
     with pytest.raises(ValueError, match="Invalid revision"):
         resolve_commit(repository, "--all")
+
+
+def test_reads_eligible_blobs_in_one_git_process(
+    repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = "value = 'café'\n# no final newline"
+    commit_files(
+        repository,
+        {"nested/a.py": source, "nested/copy.py": source, "skip.bin": "ignored"},
+        "v3",
+    )
+    calls: list[list[str]] = []
+    popen = subprocess.Popen
+
+    def track_process(args, *positional, **keywords):
+        if "cat-file" in args:
+            calls.append(args[3:])
+        return popen(args, *positional, **keywords)
+
+    monkeypatch.setattr(subprocess, "Popen", track_process)
+    snapshot = load_revision(repository, "v3")
+    files = {
+        chunk.path: chunk.content for chunk in snapshot.chunks if chunk.kind == "file"
+    }
+
+    assert calls == [["cat-file", "--batch"]]
+    assert files["nested/a.py"] == files["nested/copy.py"] == source
+    assert "skip.bin" not in files
+    assert not snapshot.errors

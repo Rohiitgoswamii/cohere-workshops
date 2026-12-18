@@ -1,9 +1,12 @@
 """Load repository chunks from Git revisions and label their versions."""
 
 import subprocess
+from collections.abc import Iterator
+from contextlib import closing
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryFile
 
 from cohere_workshops.chunks import RepositoryChunk, chunk_document
 from cohere_workshops.corpus import CorpusError
@@ -99,6 +102,57 @@ def _tree_entries(repository: Path, commit: str) -> list[tuple[str, str, int]]:
     return sorted(entries)
 
 
+def _read_blobs(
+    repository: Path, entries: list[tuple[str, str, int]]
+) -> Iterator[bytes]:
+    """Read eligible blobs, in order, without buffering a whole revision in RAM."""
+    if not entries:
+        return
+
+    # A seekable stream of object IDs lets Git read ahead while stdout is drained.
+    # Only IDs (not file contents) are written to disk.
+    with TemporaryFile() as requests, TemporaryFile() as diagnostics:
+        for _, object_id, _ in entries:
+            requests.write(object_id.encode("ascii") + b"\n")
+        requests.seek(0)
+
+        try:
+            process = subprocess.Popen(
+                ["git", "-C", str(repository), "cat-file", "--batch"],
+                stdin=requests,
+                stdout=subprocess.PIPE,
+                stderr=diagnostics,
+            )
+        except FileNotFoundError as error:
+            raise RuntimeError("Git is required to read repository revisions") from error
+
+        with process:
+            assert process.stdout is not None
+            try:
+                for path, object_id, size in entries:
+                    header = process.stdout.readline().split()
+                    expected = [
+                        object_id.encode("ascii"),
+                        b"blob",
+                        str(size).encode("ascii"),
+                    ]
+                    if header != expected:
+                        raise ValueError(
+                            f"Git did not return the expected blob for {path!r}"
+                        )
+                    raw = process.stdout.read(size)
+                    if len(raw) != size or process.stdout.read(1) != b"\n":
+                        raise ValueError(f"Git returned an incomplete blob for {path!r}")
+                    yield raw
+                if process.wait():
+                    diagnostics.seek(0)
+                    message = diagnostics.read().decode("utf-8", "replace").strip()
+                    raise ValueError(message or "Git batch command failed")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+
 def load_revision(repository: Path, revision: str) -> RevisionSnapshot:
     """Chunk every supported file exactly as it existed at one revision."""
     repository = repository.resolve()
@@ -107,6 +161,7 @@ def load_revision(repository: Path, revision: str) -> RevisionSnapshot:
     exclusions: list[ExcludedFile] = []
     errors: list[CorpusError] = []
 
+    eligible: list[tuple[str, str, int]] = []
     for path, object_id, size in _tree_entries(repository, commit):
         parsed = PurePosixPath(path)
 
@@ -121,33 +176,37 @@ def load_revision(repository: Path, revision: str) -> RevisionSnapshot:
             exclusions.append(ExcludedFile(path, "file_too_large"))
             continue
 
-        raw = _git(repository, "cat-file", "blob", object_id)
-        try:
-            content = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            errors.append(CorpusError(path, "load", "invalid_utf8"))
-            continue
+        eligible.append((path, object_id, size))
 
-        if detect_secret_types(content):
-            exclusions.append(ExcludedFile(path, "suspected_secret"))
-            continue
+    with closing(_read_blobs(repository, eligible)) as blobs:
+        for (path, _, _), raw in zip(eligible, blobs, strict=True):
+            parsed = PurePosixPath(path)
+            try:
+                content = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                errors.append(CorpusError(path, "load", "invalid_utf8"))
+                continue
 
-        document = RepositoryDocument(
-            path=path,
-            language=LANGUAGES.get(parsed.suffix.lower(), "text"),
-            content=content,
-            content_hash=sha256(content.encode("utf-8")).hexdigest(),
-        )
-        try:
-            chunks.extend(chunk_document(document))
-        except SyntaxError:
-            errors.append(CorpusError(path, "chunk", "invalid_python_syntax"))
+            if detect_secret_types(content):
+                exclusions.append(ExcludedFile(path, "suspected_secret"))
+                continue
+
+            document = RepositoryDocument(
+                path=path,
+                language=LANGUAGES.get(parsed.suffix.lower(), "text"),
+                content=content,
+                content_hash=sha256(content.encode("utf-8")).hexdigest(),
+            )
+            try:
+                chunks.extend(chunk_document(document))
+            except SyntaxError:
+                errors.append(CorpusError(path, "chunk", "invalid_python_syntax"))
 
     return RevisionSnapshot(
         revision=revision,
         commit=commit,
         chunks=tuple(chunks),
-        exclusions=tuple(exclusions),
+        exclusions=tuple(sorted(exclusions, key=lambda item: item.path)),
         errors=tuple(errors),
     )
 
