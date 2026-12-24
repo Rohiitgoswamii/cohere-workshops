@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 from cohere_workshops.agent import agent_record, run_agent
 from cohere_workshops.agent_tools import CodeSearchTool, TargetValidator
+from cohere_workshops.api_usage import UsageClient
 from cohere_workshops.embeddings import EMBED_MODEL
 from cohere_workshops.prediction import COMMAND_MODEL
 from cohere_workshops.rerank_cli import OfflineClient, commit_dates, create_client
@@ -109,7 +110,8 @@ def main(arguments: Sequence[str] | None = None) -> None:
     repository = Path(options.repository)
     target = options.target or options.new
 
-    client = OfflineAgentClient() if options.offline else create_client(False)
+    usage_client = None if options.offline else UsageClient(create_client(False))
+    client = OfflineAgentClient() if usage_client is None else usage_client
     models = (
         {"embed": "offline", "rerank": "offline", "command": "offline"}
         if options.offline
@@ -176,7 +178,9 @@ def main(arguments: Sequence[str] | None = None) -> None:
     print(f"Stale references in answer: {', '.join(result.stale) or 'none'}")
 
     run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    append_records(options.output, [agent_record(result, tool, run_id=run_id, models=models)])
+    record = agent_record(result, tool, run_id=run_id, models=models)
+    record["api_calls"] = usage_client.calls if usage_client is not None else []
+    append_records(options.output, [record])
     print(f"\nSaved trace to {options.output}")
 
 

@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -41,6 +42,7 @@ def test_offline_run_prints_trace_and_saves_it(
     assert "REJECTED" in printed
     assert "Answer:" in printed
     assert record["models"]["command"] == "offline"
+    assert record["api_calls"] == []
     assert record["target"]["commit"] == resolve_commit(demo_repository, "v2")
     assert record["references"]
 
@@ -81,7 +83,13 @@ def test_command_model_is_used_and_recorded(
 
         def chat(self, **kwargs: object) -> object:
             self.chat_models.append(kwargs["model"])
-            return super().chat(**kwargs)
+            response = super().chat(**kwargs)
+            response.meta = SimpleNamespace(
+                tokens=SimpleNamespace(input_tokens=26, output_tokens=0),
+                billed_units=SimpleNamespace(input_tokens=12, output_tokens=0),
+                unrelated="not for the trace",
+            )
+            return response
 
     client = RecordingClient()
     monkeypatch.setattr(agent_cli, "create_client", lambda offline: client)
@@ -101,6 +109,21 @@ def test_command_model_is_used_and_recorded(
     assert client.chat_models
     assert set(client.chat_models) == {"command-a-03-2025"}
     assert record["models"]["command"] == "command-a-03-2025"
+    calls = record["api_calls"]
+    assert {call["endpoint"] for call in calls} == {"chat", "embed", "rerank"}
+    chat_calls = [call for call in calls if call["endpoint"] == "chat"]
+    assert len(chat_calls) == len(client.chat_models)
+    for call in chat_calls:
+        assert call["model"] == "command-a-03-2025"
+        assert call["elapsed_ms"] >= 0
+        assert call["tokens"] == {"input_tokens": 26, "output_tokens": 0}
+        assert call["billed_units"] == {"input_tokens": 12, "output_tokens": 0}
+        assert "not for the trace" not in str(call)
+    assert all(
+        "tokens" not in call and "billed_units" not in call
+        for call in calls
+        if call["endpoint"] != "chat"
+    )
 
 
 def test_no_git_filter_runs_the_ablation_and_records_it(
